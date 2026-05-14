@@ -1,0 +1,916 @@
+// ============================================================
+// módulo top_audio
+// ============================================================
+
+module top_audio (
+
+    input  logic clk_125MHz,
+    input  logic btn_reset,
+
+    input  logic [1:0] sw,
+
+    input  logic AUD_ADCDAT,
+
+    output logic AUD_DACDAT,
+    output logic AUD_BCLK,
+    output logic AUD_ADCLRCK,
+    output logic AUD_DACLRCK,
+    output logic AUD_XCK,
+
+    inout  wire  AUD_SDA,
+    output logic AUD_SCL,
+
+    output logic AUD_MUTE,
+
+    output logic codec_ready,
+    output logic ack_error_led
+);
+
+    logic clk_audio;
+    logic pll_locked;
+
+    clk_wiz_audio clkgen (
+        .clk_in1(clk_125MHz),
+        .reset(btn_reset),
+        .clk_out1(clk_audio),
+        .locked(pll_locked)
+    );
+
+    assign AUD_XCK = clk_audio;
+
+    logic reset;
+    assign reset = ~pll_locked | btn_reset;
+
+    assign AUD_MUTE = 1'b1;
+
+    logic bclk;
+    logic lrclk;
+    logic bclk_rise;
+    logic bclk_fall;
+    logic [5:0] bit_cnt;
+
+    i2s_clock_gen i2s_clocks (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .bclk(bclk),
+        .lrclk(lrclk),
+        .bclk_rise(bclk_rise),
+        .bclk_fall(bclk_fall),
+        .bit_cnt(bit_cnt)
+    );
+
+    assign AUD_BCLK    = bclk;
+    assign AUD_ADCLRCK = lrclk;
+    assign AUD_DACLRCK = lrclk;
+
+    logic signed [23:0] rx_left;
+    logic signed [23:0] rx_right;
+    logic signed [23:0] tx_left;
+    logic signed [23:0] tx_right;
+    logic sample_valid;
+
+    i2s_rx_24 i_rx (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .bclk_rise(bclk_rise),
+        .bit_cnt(bit_cnt),
+        .sdata(AUD_ADCDAT),
+        .left_sample(rx_left),
+        .right_sample(rx_right),
+        .sample_valid(sample_valid)
+    );
+
+    audio_fx_top i_dsp (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .sample_valid(sample_valid),
+        .sw_echo(sw[0]),
+        .sw_fir(sw[1]),
+        .left_in(rx_left),
+        .right_in(rx_right),
+        .left_out(tx_left),
+        .right_out(tx_right)
+    );
+
+    i2s_tx_24 i_tx (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .bclk_fall(bclk_fall),
+        .bit_cnt(bit_cnt),
+        .left_sample(tx_left),
+        .right_sample(tx_right),
+        .sdata(AUD_DACDAT)
+    );
+
+    ssm2603_config codec_cfg (
+        .clk(clk_125MHz),
+        .reset(reset),
+        .scl(AUD_SCL),
+        .sda(AUD_SDA),
+        .ready(codec_ready),
+        .ack_error_out(ack_error_led)
+    );
+
+endmodule
+
+
+// ============================================================
+// I2S CLOCK GENERATOR
+// MCLK  = 12.288 MHz
+// BCLK  = 1.536 MHz
+// LRCLK = 48 kHz
+// 64 BCLK per stereo frame
+// ============================================================
+
+module i2s_clock_gen (
+
+    input  logic clk_audio,
+    input  logic reset,
+
+    output logic bclk,
+    output logic lrclk,
+
+    output logic bclk_rise,
+    output logic bclk_fall,
+
+    output logic [5:0] bit_cnt
+);
+
+    logic [2:0] div_cnt;
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+            div_cnt   <= 0;
+            bclk      <= 0;
+            lrclk     <= 0;
+            bit_cnt   <= 0;
+            bclk_rise <= 0;
+            bclk_fall <= 0;
+        end else begin
+            bclk_rise <= 0;
+            bclk_fall <= 0;
+
+            if (div_cnt == 3) begin
+                div_cnt <= 0;
+                bclk <= ~bclk;
+
+                if (bclk == 0) begin
+                    bclk_rise <= 1;
+                end else begin
+                    bclk_fall <= 1;
+
+                    if (bit_cnt == 6'd63)
+                        bit_cnt <= 6'd0;
+                    else
+                        bit_cnt <= bit_cnt + 6'd1;
+
+                    if (bit_cnt == 6'd31 || bit_cnt == 6'd63)
+                        lrclk <= ~lrclk;
+                end
+            end else begin
+                div_cnt <= div_cnt + 1;
+            end
+        end
+    end
+
+endmodule
+
+
+// ============================================================
+// I2S RX 24-bit
+// Captura en bclk_rise
+// ============================================================
+
+module i2s_rx_24 (
+
+    input  logic clk_audio,
+    input  logic reset,
+
+    input  logic bclk_rise,
+    input  logic [5:0] bit_cnt,
+
+    input  logic sdata,
+
+    output logic signed [23:0] left_sample,
+    output logic signed [23:0] right_sample,
+
+    output logic sample_valid
+);
+
+    logic [23:0] shift_reg;
+    logic [23:0] next_shift;
+
+    assign next_shift = {shift_reg[22:0], sdata};
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+            shift_reg    <= 24'd0;
+            left_sample  <= 24'sd0;
+            right_sample <= 24'sd0;
+            sample_valid <= 1'b0;
+        end else begin
+
+            sample_valid <= 1'b0;
+
+            if (bclk_rise) begin
+
+                if (bit_cnt == 6'd1) begin
+                    shift_reg <= {23'd0, sdata};
+                end
+                else if (bit_cnt >= 6'd2 && bit_cnt <= 6'd24) begin
+                    shift_reg <= next_shift;
+
+                    if (bit_cnt == 6'd24)
+                        left_sample <= next_shift;
+                end
+
+                else if (bit_cnt == 6'd33) begin
+                    shift_reg <= {23'd0, sdata};
+                end
+                else if (bit_cnt >= 6'd34 && bit_cnt <= 6'd56) begin
+                    shift_reg <= next_shift;
+
+                    if (bit_cnt == 6'd56) begin
+                        right_sample <= next_shift;
+                        sample_valid <= 1'b1;
+                    end
+                end
+
+            end
+        end
+    end
+
+endmodule
+
+
+// ============================================================
+// I2S TX 24-bit
+// Cambia datos en bclk_fall
+// ============================================================
+
+module i2s_tx_24 (
+
+    input  logic clk_audio,
+    input  logic reset,
+
+    input  logic bclk_fall,
+    input  logic [5:0] bit_cnt,
+
+    input  logic signed [23:0] left_sample,
+    input  logic signed [23:0] right_sample,
+
+    output logic sdata
+);
+
+    logic [23:0] shift_reg;
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+            shift_reg <= 24'd0;
+            sdata     <= 1'b0;
+        end
+        else if (bclk_fall) begin
+
+            if (bit_cnt == 6'd0) begin
+                shift_reg <= left_sample;
+                sdata <= 1'b0;
+            end
+
+            else if (bit_cnt >= 6'd1 && bit_cnt <= 6'd24) begin
+                sdata <= shift_reg[23];
+                shift_reg <= {shift_reg[22:0], 1'b0};
+            end
+
+            else if (bit_cnt == 6'd32) begin
+                shift_reg <= right_sample;
+                sdata <= 1'b0;
+            end
+
+            else if (bit_cnt >= 6'd33 && bit_cnt <= 6'd56) begin
+                sdata <= shift_reg[23];
+                shift_reg <= {shift_reg[22:0], 1'b0};
+            end
+
+            else begin
+                sdata <= 1'b0;
+            end
+        end
+    end
+
+endmodule
+
+
+// ============================================================
+// AUDIO FX TOP
+// sw[0] = echo
+// sw[1] = FIR low-pass
+//
+// 00 -> clean
+// 01 -> echo
+// 10 -> FIR
+// 11 -> FIR + echo
+// ============================================================
+
+module audio_fx_top (
+
+    input logic clk_audio,
+    input logic reset,
+    input logic sample_valid,
+
+    input logic sw_echo,
+    input logic sw_fir,
+
+    input logic signed [23:0] left_in,
+    input logic signed [23:0] right_in,
+
+    output logic signed [23:0] left_out,
+    output logic signed [23:0] right_out
+);
+
+    logic signed [23:0] fir_left;
+    logic signed [23:0] fir_right;
+
+    logic signed [23:0] echo_left;
+    logic signed [23:0] echo_right;
+
+    logic signed [23:0] selected_left;
+    logic signed [23:0] selected_right;
+
+    fir_dsp i_fir (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .sample_valid(sample_valid),
+
+        .left_in(left_in),
+        .right_in(right_in),
+
+        .left_out(fir_left),
+        .right_out(fir_right)
+    );
+
+    always_comb begin
+        if (sw_fir) begin
+            selected_left  = fir_left;
+            selected_right = fir_right;
+        end else begin
+            selected_left  = left_in;
+            selected_right = right_in;
+        end
+    end
+
+    echo_bram i_echo (
+        .clk_audio(clk_audio),
+        .reset(reset),
+        .sample_valid(sample_valid),
+
+        .left_in(selected_left),
+        .right_in(selected_right),
+
+        .left_out(echo_left),
+        .right_out(echo_right)
+    );
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+            left_out  <= 24'sd0;
+            right_out <= 24'sd0;
+        end else if (sample_valid) begin
+            if (sw_echo) begin
+                left_out  <= echo_left;
+                right_out <= echo_right;
+            end else begin
+                left_out  <= selected_left;
+                right_out <= selected_right;
+            end
+        end
+    end
+
+endmodule
+
+
+// ============================================================
+// módulo echo_bram
+// =======================
+
+module echo_bram #(
+
+    parameter int DELAY_SAMPLES = 16384,
+    parameter int ADDR_WIDTH = 14
+
+)(
+
+    input logic clk_audio,
+    input logic reset,
+    input logic sample_valid,
+
+    input logic signed [23:0] left_in,
+    input logic signed [23:0] right_in,
+
+    output logic signed [23:0] left_out,
+    output logic signed [23:0] right_out
+);
+
+    (* ram_style = "block" *) logic signed [23:0] delay_l [0:DELAY_SAMPLES-1];
+    (* ram_style = "block" *) logic signed [23:0] delay_r [0:DELAY_SAMPLES-1];
+
+    logic [ADDR_WIDTH-1:0] addr;
+
+    logic signed [23:0] delayed_l;
+    logic signed [23:0] delayed_r;
+
+    logic signed [25:0] mix_l;
+    logic signed [25:0] mix_r;
+
+    function automatic signed [23:0] saturate_24(input signed [25:0] x);
+        begin
+            if (x > 26'sd7000000)
+                saturate_24 = 24'sd7000000;
+            else if (x < -26'sd7000000)
+                saturate_24 = -24'sd7000000;
+            else
+                saturate_24 = x[23:0];
+        end
+    endfunction
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+            addr      <= 0;
+            delayed_l <= 24'sd0;
+            delayed_r <= 24'sd0;
+            left_out  <= 24'sd0;
+            right_out <= 24'sd0;
+        end else if (sample_valid) begin
+
+            delayed_l <= delay_l[addr];
+            delayed_r <= delay_r[addr];
+
+            delay_l[addr] <= left_in;
+            delay_r[addr] <= right_in;
+
+            mix_l = left_in + (delayed_l >>> 1);
+            mix_r = right_in + (delayed_r >>> 1);
+
+            left_out  <= saturate_24(mix_l);
+            right_out <= saturate_24(mix_r);
+
+            addr <= addr + 1'b1;
+        end
+    end
+
+endmodule
+
+
+// ============================================================
+// módulo fir_dsp
+// ============================================================
+module fir_dsp (
+
+    input  logic clk_audio,
+    input  logic reset,
+    input  logic sample_valid,
+
+    input  logic signed [23:0] left_in,
+    input  logic signed [23:0] right_in,
+
+    output logic signed [23:0] left_out,
+    output logic signed [23:0] right_out
+);
+
+    localparam int TAPS = 24;
+
+    // 8-tap band-pass FIR (approx. 2 kHz - 7 kHz @ 48 kHz)
+    // Symmetric, zero-sum (band-pass behavior), Q15-scaled
+    localparam logic signed [15:0] C [0:TAPS-1] = '{
+     -16'sd50,
+     -16'sd120,
+      16'sd200,
+      16'sd600,
+      16'sd1200,
+      16'sd2000,
+      16'sd2800,
+      16'sd3500,
+      16'sd3800,
+      16'sd3500,
+      16'sd2800,
+      16'sd2000,
+
+      16'sd2000,
+      16'sd2800,
+      16'sd3500,
+      16'sd3800,
+      16'sd3500,
+      16'sd2800,
+      16'sd2000,
+      16'sd1200,
+      16'sd600,
+      16'sd200,
+     -16'sd120,
+     -16'sd50
+};
+
+    logic signed [23:0] x_l [0:TAPS-1];
+    logic signed [23:0] x_r [0:TAPS-1];
+
+    logic signed [43:0] acc_l;
+    logic signed [43:0] acc_r;
+
+    integer i;
+
+    function automatic signed [23:0] saturate_24(input signed [43:0] x);
+        begin
+            if (x > 44'sd7000000)
+                saturate_24 = 24'sd7000000;
+            else if (x < -44'sd7000000)
+                saturate_24 = -24'sd7000000;
+            else
+                saturate_24 = x[23:0];
+        end
+    endfunction
+
+    always_comb begin
+        acc_l = 44'sd0;
+        acc_r = 44'sd0;
+
+        for (i = 0; i < TAPS; i = i + 1) begin
+            acc_l = acc_l + x_l[i] * C[i];
+            acc_r = acc_r + x_r[i] * C[i];
+        end
+    end
+
+    always_ff @(posedge clk_audio) begin
+        if (reset) begin
+
+            for (i = 0; i < TAPS; i = i + 1) begin
+                x_l[i] <= 24'sd0;
+                x_r[i] <= 24'sd0;
+            end
+
+            left_out  <= 24'sd0;
+            right_out <= 24'sd0;
+
+        end else if (sample_valid) begin
+
+            for (i = TAPS-1; i > 0; i = i - 1) begin
+                x_l[i] <= x_l[i-1];
+                x_r[i] <= x_r[i-1];
+            end
+
+            x_l[0] <= left_in;
+            x_r[0] <= right_in;
+
+            left_out  <= saturate_24(acc_l >>> 15);
+            right_out <= saturate_24(acc_r >>> 15);
+
+        end
+    end
+
+endmodule
+// ============================================================
+// módulo ssm2603_config
+// ============================================================
+
+module ssm2603_config (
+
+    input  logic clk,
+    input  logic reset,
+
+    output logic scl,
+    inout  wire  sda,
+
+    output logic ready,
+    output logic ack_error_out
+);
+
+    logic start;
+    logic busy;
+    logic done;
+    logic ack_error;
+
+    logic [6:0] reg_addr;
+    logic [8:0] reg_data;
+    logic [3:0] index;
+
+    typedef enum logic [2:0] {
+        CFG_RESET_WAIT,
+        CFG_LOAD,
+        CFG_START,
+        CFG_WAIT,
+        CFG_DELAY,
+        CFG_DONE
+    } state_t;
+
+    state_t state;
+
+    logic [19:0] wait_count;
+
+    always_comb begin
+        case (index)
+            4'd0:  begin reg_addr = 7'h0F; reg_data = 9'h000; end
+
+            4'd1:  begin reg_addr = 7'h00; reg_data = 9'h017; end
+            4'd2:  begin reg_addr = 7'h01; reg_data = 9'h017; end
+
+            4'd3:  begin reg_addr = 7'h02; reg_data = 9'h070; end
+            4'd4:  begin reg_addr = 7'h03; reg_data = 9'h070; end
+
+            4'd5:  begin reg_addr = 7'h04; reg_data = 9'h010; end
+            4'd6:  begin reg_addr = 7'h05; reg_data = 9'h000; end
+            4'd7:  begin reg_addr = 7'h06; reg_data = 9'h000; end
+            4'd8:  begin reg_addr = 7'h07; reg_data = 9'h00A; end
+            4'd9:  begin reg_addr = 7'h08; reg_data = 9'h000; end
+            4'd10: begin reg_addr = 7'h09; reg_data = 9'h001; end
+
+            default: begin reg_addr = 7'h00; reg_data = 9'h000; end
+        endcase
+    end
+
+    i2c_write3 i2c (
+        .clk(clk),
+        .reset(reset),
+
+        .start(start),
+
+        .byte0(8'h34),
+        .byte1({reg_addr, reg_data[8]}),
+        .byte2(reg_data[7:0]),
+
+        .scl(scl),
+        .sda(sda),
+
+        .busy(busy),
+        .done(done),
+        .ack_error(ack_error)
+    );
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            state      <= CFG_RESET_WAIT;
+            index      <= 0;
+            start      <= 0;
+            ready      <= 0;
+            wait_count <= 0;
+        end else begin
+            case (state)
+
+                CFG_RESET_WAIT: begin
+                    start <= 0;
+                    ready <= 0;
+
+                    if (wait_count == 20'd500000) begin
+                        wait_count <= 0;
+                        index <= 0;
+                        state <= CFG_LOAD;
+                    end else begin
+                        wait_count <= wait_count + 1;
+                    end
+                end
+
+                CFG_LOAD: begin
+                    start <= 0;
+
+                    if (!busy) begin
+                        start <= 1;
+                        state <= CFG_START;
+                    end
+                end
+
+                CFG_START: begin
+                    start <= 1;
+
+                    if (busy) begin
+                        start <= 0;
+                        state <= CFG_WAIT;
+                    end
+                end
+
+                CFG_WAIT: begin
+                    start <= 0;
+
+                    if (done) begin
+                        state <= CFG_DELAY;
+                    end
+                end
+
+                CFG_DELAY: begin
+                    start <= 0;
+
+                    if (wait_count == 20'd50000) begin
+                        wait_count <= 0;
+
+                        if (index == 10) begin
+                            state <= CFG_DONE;
+                        end else begin
+                            index <= index + 1;
+                            state <= CFG_LOAD;
+                        end
+                    end else begin
+                        wait_count <= wait_count + 1;
+                    end
+                end
+
+                CFG_DONE: begin
+                    start <= 0;
+                    ready <= 1;
+                    state <= CFG_DONE;
+                end
+
+            endcase
+        end
+    end
+
+    assign ack_error_out = ack_error;
+
+endmodule
+
+
+// ============================================================
+// módulo i2c_write3
+// ============================================================
+
+module i2c_write3 (
+
+    input  logic clk,
+    input  logic reset,
+
+    input  logic start,
+
+    input  logic [7:0] byte0,
+    input  logic [7:0] byte1,
+    input  logic [7:0] byte2,
+
+    output logic scl,
+    inout  wire  sda,
+
+    output logic busy,
+    output logic done,
+    output logic ack_error
+);
+
+    localparam integer CLK_FREQ = 125_000_000;
+    localparam integer I2C_FREQ = 100_000;
+    localparam integer TICK_DIV = CLK_FREQ / (I2C_FREQ * 4);
+
+    logic [15:0] div_count;
+    logic tick;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            div_count <= 0;
+            tick <= 0;
+        end else begin
+            if (div_count == TICK_DIV-1) begin
+                div_count <= 0;
+                tick <= 1;
+            end else begin
+                div_count <= div_count + 1;
+                tick <= 0;
+            end
+        end
+    end
+
+    logic sda_drive_low;
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+
+    typedef enum logic [3:0] {
+        ST_IDLE,
+        ST_START_A,
+        ST_START_B,
+        ST_BIT_A,
+        ST_BIT_B,
+        ST_BIT_C,
+        ST_ACK_A,
+        ST_ACK_B,
+        ST_ACK_C,
+        ST_STOP_A,
+        ST_STOP_B,
+        ST_STOP_C,
+        ST_DONE
+    } state_t;
+
+    state_t state;
+
+    logic [23:0] shift_reg;
+    logic [4:0]  bit_index;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            state <= ST_IDLE;
+
+            scl <= 1;
+            sda_drive_low <= 0;
+
+            busy <= 0;
+            done <= 0;
+            ack_error <= 0;
+
+            shift_reg <= 0;
+            bit_index <= 0;
+        end else begin
+            done <= 0;
+
+            if (tick) begin
+                case (state)
+
+                    ST_IDLE: begin
+                        scl <= 1;
+                        sda_drive_low <= 0;
+                        busy <= 0;
+
+                        if (start) begin
+                            shift_reg <= {byte0, byte1, byte2};
+                            bit_index <= 23;
+                            ack_error <= 0;
+                            busy <= 1;
+                            state <= ST_START_A;
+                        end
+                    end
+
+                    ST_START_A: begin
+                        scl <= 1;
+                        sda_drive_low <= 1;
+                        state <= ST_START_B;
+                    end
+
+                    ST_START_B: begin
+                        scl <= 0;
+                        state <= ST_BIT_A;
+                    end
+
+                    ST_BIT_A: begin
+                        scl <= 0;
+                        sda_drive_low <= (shift_reg[bit_index] == 1'b0);
+                        state <= ST_BIT_B;
+                    end
+
+                    ST_BIT_B: begin
+                        scl <= 1;
+                        state <= ST_BIT_C;
+                    end
+
+                    ST_BIT_C: begin
+                        scl <= 0;
+
+                        if (bit_index == 16 || bit_index == 8 || bit_index == 0)
+                            state <= ST_ACK_A;
+                        else begin
+                            bit_index <= bit_index - 1;
+                            state <= ST_BIT_A;
+                        end
+                    end
+
+                    ST_ACK_A: begin
+                        scl <= 0;
+                        sda_drive_low <= 0;
+                        state <= ST_ACK_B;
+                    end
+
+                    ST_ACK_B: begin
+                        scl <= 1;
+
+                        if (sda == 1'b1)
+                            ack_error <= 1;
+
+                        state <= ST_ACK_C;
+                    end
+
+                    ST_ACK_C: begin
+                        scl <= 0;
+
+                        if (bit_index == 0) begin
+                            state <= ST_STOP_A;
+                        end else begin
+                            bit_index <= bit_index - 1;
+                            state <= ST_BIT_A;
+                        end
+                    end
+
+                    ST_STOP_A: begin
+                        scl <= 0;
+                        sda_drive_low <= 1;
+                        state <= ST_STOP_B;
+                    end
+
+                    ST_STOP_B: begin
+                        scl <= 1;
+                        sda_drive_low <= 1;
+                        state <= ST_STOP_C;
+                    end
+
+                    ST_STOP_C: begin
+                        scl <= 1;
+                        sda_drive_low <= 0;
+                        state <= ST_DONE;
+                    end
+
+                    ST_DONE: begin
+                        busy <= 0;
+                        done <= 1;
+                        state <= ST_IDLE;
+                    end
+
+                endcase
+            end
+        end
+    end
+
+endmodule
